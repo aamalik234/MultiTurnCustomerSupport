@@ -1,0 +1,172 @@
+#
+# Multi-Turn Customer Support Workflow
+#
+# This workflow demonstrates a multi-turn conversation pattern using three agents
+# to handle customer support requests. Each agent can ask clarifying questions
+# to the customer before proceeding.
+#
+# Agents:
+#   1. IntakeAgent    - Greets the customer, gathers issue details via clarifying questions
+#   2. DiagnosticAgent - Troubleshoots the issue interactively with the customer
+#   3. ResolutionAgent - Summarizes the outcome or escalates to a human agent
+#
+# Example input:
+#   I'm having a problem with my recent order.
+#
+kind: Workflow
+trigger:
+
+  kind: OnConversationStart
+  id: workflow_demo
+  actions:
+
+    # ──────────────────────────────────────────────────────────
+    # Step 1 — Intake: Gather issue details via clarifying questions
+    # ──────────────────────────────────────────────────────────
+    - kind: InvokeAzureAgent
+      id: intake_agent
+      conversationId: =System.ConversationId
+      agent:
+        name: IntakeAgent
+      input:
+        externalLoop:
+          when: =Not(Local.IntakeResult.IsInfoComplete)
+      output:
+        responseObject: Local.IntakeResult
+
+    # Notify workflow progress
+    - kind: SendActivity
+      id: log_intake_complete
+      activity: |-
+        ───────────────────────────────────
+        ✓ Issue intake complete. Starting diagnosis...
+        Customer: {Local.IntakeResult.CustomerName}
+        Issue: {Local.IntakeResult.IssueSummary}
+        ───────────────────────────────────
+
+    # ──────────────────────────────────────────────────────────
+    # Step 2 — Diagnosis: Troubleshoot interactively
+    # ──────────────────────────────────────────────────────────
+    - kind: CreateConversation
+      id: conversation_diagnostic
+      conversationId: Local.DiagnosticConversationId
+
+    - kind: InvokeAzureAgent
+      id: diagnostic_agent
+      conversationId: =Local.DiagnosticConversationId
+      agent:
+        name: DiagnosticAgent
+      input:
+        messages: |-
+          =Table(
+            {
+              Role: "user",
+              Content: Concatenate(
+                "Please help me diagnose this issue. Customer: ", Local.IntakeResult.CustomerName,
+                ", Order: ", Local.IntakeResult.OrderNumber,
+                ", Category: ", Local.IntakeResult.IssueCategory,
+                ", Issue: ", Local.IntakeResult.IssueSummary
+              )
+            }
+          )
+        arguments:
+          CustomerName: =Local.IntakeResult.CustomerName
+          OrderNumber: =Local.IntakeResult.OrderNumber
+          IssueSummary: =Local.IntakeResult.IssueSummary
+          IssueCategory: =Local.IntakeResult.IssueCategory
+        externalLoop:
+          when: |-
+            =Not(Local.DiagnosticResult.IsResolved)
+             And
+             Not(Local.DiagnosticResult.NeedsEscalation)
+      output:
+        autoSend: true
+        responseObject: Local.DiagnosticResult
+
+    # ──────────────────────────────────────────────────────────
+    # Step 3 — Resolution or Escalation
+    # ──────────────────────────────────────────────────────────
+    - kind: ConditionGroup
+      id: check_resolution
+      conditions:
+
+        # Issue resolved — generate resolution summary
+        - condition: =Local.DiagnosticResult.IsResolved
+          id: handle_resolved
+          actions:
+
+            - kind: CreateConversation
+              id: conversation_resolution
+              conversationId: Local.ResolutionConversationId
+
+            - kind: InvokeAzureAgent
+              id: resolution_agent_resolved
+              conversationId: =Local.ResolutionConversationId
+              agent:
+                name: ResolutionAgent
+              input:
+                messages: |-
+                  =Table(
+                    {
+                      Role: "user",
+                      Content: Concatenate(
+                        "Please provide a resolution summary. Customer: ", Local.IntakeResult.CustomerName,
+                        ", Order: ", Local.IntakeResult.OrderNumber,
+                        ", Issue: ", Local.IntakeResult.IssueSummary,
+                        ", Steps: ", Local.DiagnosticResult.ResolutionSteps
+                      )
+                    }
+                  )
+                arguments:
+                  CustomerName: =Local.IntakeResult.CustomerName
+                  OrderNumber: =Local.IntakeResult.OrderNumber
+                  IssueSummary: =Local.IntakeResult.IssueSummary
+                  ResolutionSteps: =Local.DiagnosticResult.ResolutionSteps
+                  Outcome: "Resolved"
+              output:
+                autoSend: true
+
+            - kind: GotoAction
+              id: end_resolved
+              actionId: all_done
+
+      # Needs escalation
+      elseActions:
+
+        - kind: CreateConversation
+          id: conversation_escalation
+          conversationId: Local.EscalationConversationId
+
+        - kind: InvokeAzureAgent
+          id: resolution_agent_escalate
+          conversationId: =Local.EscalationConversationId
+          agent:
+            name: ResolutionAgent
+          input:
+            messages: |-
+              =Table(
+                {
+                  Role: "user",
+                  Content: Concatenate(
+                    "Please handle escalation. Customer: ", Local.IntakeResult.CustomerName,
+                    ", Order: ", Local.IntakeResult.OrderNumber,
+                    ", Issue: ", Local.IntakeResult.IssueSummary,
+                    ", Steps: ", Local.DiagnosticResult.ResolutionSteps
+                  )
+                }
+              )
+            arguments:
+              CustomerName: =Local.IntakeResult.CustomerName
+              OrderNumber: =Local.IntakeResult.OrderNumber
+              IssueSummary: =Local.IntakeResult.IssueSummary
+              ResolutionSteps: =Local.DiagnosticResult.ResolutionSteps
+              Outcome: "Escalated"
+            externalLoop:
+              when: =Not(Local.EscalationResult.IsComplete)
+          output:
+            autoSend: true
+            responseObject: Local.EscalationResult
+
+    # All done
+    - kind: EndWorkflow
+      id: all_done
